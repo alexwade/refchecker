@@ -31,7 +31,7 @@ import re
 from typing import Dict, List, Tuple, Optional, Any, Union
 from urllib.parse import quote_plus
 from refchecker.utils.doi_utils import extract_doi_from_url
-from refchecker.utils.text_utils import normalize_author_name, normalize_text, clean_title_basic, find_best_match, is_name_match, compare_authors, clean_title_for_search
+from refchecker.utils.text_utils import normalize_author_name, normalize_text, clean_title_basic, find_best_match, is_name_match, compare_authors, clean_title_for_search, cited_authors_all_strictly_match
 from refchecker.utils.error_utils import format_year_mismatch, format_doi_mismatch
 from refchecker.config.settings import get_config
 
@@ -557,27 +557,62 @@ class CrossRefReferenceChecker:
         if not work_data:
             logger.debug("Could not find matching work in CrossRef")
             return None, [], None
-        
+
+        # Verify title. When matched by DOI, the cited title can differ from the
+        # registrant's canonical title — correct it to CrossRef's version.
+        # (Title-search matches already cleared the similarity threshold, so a
+        # genuine title difference only surfaces on identifier matches.)
+        cr_titles = work_data.get('title', [])
+        authoritative_title = ''
+        if isinstance(cr_titles, list) and cr_titles:
+            authoritative_title = cr_titles[0]
+        elif isinstance(cr_titles, str):
+            authoritative_title = cr_titles
+        if title and authoritative_title:
+            from refchecker.utils.text_utils import compare_titles_with_latex_cleaning, strip_latex_commands, strip_html_markup
+            from refchecker.utils.error_utils import format_title_mismatch
+            if compare_titles_with_latex_cleaning(title, authoritative_title) < SIMILARITY_THRESHOLD:
+                # CrossRef titles carry JATS/HTML markup (<i>, <sub>, …); the
+                # correction should be clean text.
+                clean_correct = strip_html_markup(authoritative_title)
+                errors.append({
+                    'error_type': 'title',
+                    'error_details': format_title_mismatch(strip_latex_commands(title), clean_correct),
+                    'ref_title_correct': clean_correct,
+                })
+
         # Verify authors
         if authors:
             crossref_authors = work_data.get('author', [])
             authors_match, author_error = self.compare_authors(authors, crossref_authors)
-            
+
+            # Correct author names for error reporting
+            correct_author_names = []
+            for author in crossref_authors:
+                if 'name' in author:
+                    correct_author_names.append(author['name'])
+                elif 'given' in author and 'family' in author:
+                    correct_author_names.append(f"{author['given']} {author['family']}")
+                elif 'family' in author:
+                    correct_author_names.append(author['family'])
+
             if not authors_match:
-                # Extract correct author names for error reporting
-                correct_author_names = []
-                for author in crossref_authors:
-                    if 'name' in author:
-                        correct_author_names.append(author['name'])
-                    elif 'given' in author and 'family' in author:
-                        full_name = f"{author['given']} {author['family']}"
-                        correct_author_names.append(full_name)
-                    elif 'family' in author:
-                        correct_author_names.append(author['family'])
-                
                 errors.append({
                     'error_type': 'author',
                     'error_details': author_error,
+                    'ref_authors_correct': ', '.join(correct_author_names)
+                })
+            elif not cited_authors_all_strictly_match(authors, crossref_authors):
+                # Lenient match passed but a cited surname only matched via typo
+                # tolerance (e.g. "Matchison" vs "Mitchison"). Identity is
+                # confirmed by the DOI/title match, so correct the misspelling.
+                errors.append({
+                    'error_type': 'author',
+                    'error_details': (
+                        "Author name likely misspelled:\n"
+                        f"       cited:  {', '.join(authors)}\n"
+                        f"       actual: {', '.join(correct_author_names)}"
+                    ),
                     'ref_authors_correct': ', '.join(correct_author_names)
                 })
         

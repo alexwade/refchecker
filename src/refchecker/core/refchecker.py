@@ -395,6 +395,7 @@ class ArxivReferenceChecker:
             contact_email=None,
             enable_openalex=True,
             enable_crossref=True,
+            enable_datacite=True,
             debug_mode=debug_mode,
             cache_dir=cache_dir,
         )
@@ -403,9 +404,9 @@ class ArxivReferenceChecker:
             for key in ('s2', 'openalex', 'crossref', 'dblp'):
                 if key in self.db_paths:
                     local_services.append(f"Local {DATABASE_LABELS.get(key, key)} DB")
-            self.service_order = " → ".join(local_services + ["Semantic Scholar API", "OpenAlex", "CrossRef"])
+            self.service_order = " → ".join(local_services + ["CrossRef", "DataCite", "Semantic Scholar API", "OpenAlex"])
         else:
-            self.service_order = "Semantic Scholar API → OpenAlex → CrossRef"
+            self.service_order = "CrossRef → DataCite → Semantic Scholar API → OpenAlex"
         
         # debug mode
         self.debug_mode = debug_mode

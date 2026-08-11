@@ -130,7 +130,21 @@ class ArXivCitationChecker:
                     return arxiv_id, version
         
         return None, None
-    
+
+    def _cited_arxiv_identifier(self, reference: Dict[str, Any]) -> str:
+        """Return the *raw* cited arXiv identifier (including any junk), so a
+        malformed one can be compared against the cleaned lookup ID. Prefers an
+        explicit ``arxiv_id`` field, else the token after /abs/ or /pdf/ in the
+        cited URL."""
+        raw = (reference.get('arxiv_id') or '').strip()
+        if raw:
+            return raw
+        for u in (reference.get('url', ''), reference.get('cited_url', '')):
+            m = re.search(r'arxiv\.org/(?:abs|pdf)/([^\s/?#]+)', u or '', re.IGNORECASE)
+            if m:
+                return m.group(1)
+        return ''
+
     def fetch_bibtex(self, arxiv_id: str) -> Optional[str]:
         """
         Fetch the official BibTeX citation from ArXiv.
@@ -775,7 +789,30 @@ class ArXivCitationChecker:
             errors.append(year_warning)
 
         paper_url = f"https://arxiv.org/abs/{arxiv_id}"
-        
+
+        # Flag a malformed / mismatched cited arXiv identifier. extract_arxiv_id()
+        # leniently normalizes junk away (e.g. a stray trailing character), so
+        # the cited URL can be broken — "arxiv.org/abs/2604.14718Z" (404) — while
+        # the lookup still succeeds against the cleaned "2604.14718". Surface
+        # that as an error with the correct URL, so a bad identifier isn't
+        # silently "verified".
+        cited_raw = self._cited_arxiv_identifier(reference)
+        if cited_raw:
+            cited_base = re.sub(r'v\d+$', '', cited_raw.strip().lower())
+            well_formed = bool(
+                re.fullmatch(r'\d{4}\.\d{4,5}', cited_base)
+                or re.fullmatch(r'[a-z-]+/\d{7}', cited_base)
+            )
+            if not well_formed or cited_base != arxiv_id.strip().lower():
+                errors.append({
+                    'error_type': 'arxiv_id',
+                    'error_details': (
+                        f"Invalid arXiv identifier: cited '{cited_raw}' does not "
+                        f"match arXiv ID '{arxiv_id}'"
+                    ),
+                    'ref_url_correct': paper_url,
+                })
+
         # If no errors against latest version, we're done
         if len(errors) == 0:
             logger.debug(f"ArXivCitationChecker: Verified {arxiv_id} with no errors")

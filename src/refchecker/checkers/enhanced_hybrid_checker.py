@@ -68,6 +68,7 @@ class EnhancedHybridReferenceChecker:
                  paperclip_api_key: Optional[str] = None,
                  enable_openalex: bool = True,
                  enable_crossref: bool = True,
+                 enable_datacite: bool = True,
                  enable_arxiv_citation: bool = True,
                  enable_acl_anthology: bool = True,
                  enable_paperclip: Optional[bool] = None,
@@ -83,6 +84,7 @@ class EnhancedHybridReferenceChecker:
             contact_email: Email for polite pool access to APIs
             enable_openalex: Whether to use OpenAlex API
             enable_crossref: Whether to use CrossRef API
+            enable_datacite: Whether to use DataCite API (datasets, software, non-article outputs)
             enable_arxiv_citation: Whether to use ArXiv Citation checker as authoritative source
             enable_acl_anthology: Whether to use ACL Anthology API
             debug_mode: Whether to enable debug logging
@@ -149,7 +151,15 @@ class EnhancedHybridReferenceChecker:
             self.crossref = self._initialize_checker(
                 'crossref', 'CrossRefReferenceChecker', 'CrossRef API', email=contact_email
             )
-        
+
+        # Initialize DataCite API (datasets, software, and other non-article
+        # research outputs — complements CrossRef's journal/conference coverage)
+        self.datacite = None
+        if enable_datacite:
+            self.datacite = self._initialize_checker(
+                'datacite', 'DataCiteReferenceChecker', 'DataCite API', email=contact_email
+            )
+
         # Initialize OpenReview checker
         self.openreview = self._initialize_checker(
             'openreview_checker', 'OpenReviewReferenceChecker', 'OpenReview checker'
@@ -201,7 +211,7 @@ class EnhancedHybridReferenceChecker:
         self.cache_dir = cache_dir
         all_local_checkers = [checker for _, _, checker in self.local_db_checkers]
         for checker in (self.arxiv_citation, *all_local_checkers, self.semantic_scholar,
-                        self.openalex, self.crossref, self.openreview, self.dblp,
+                        self.openalex, self.crossref, self.datacite, self.openreview, self.dblp,
                         self.acl_anthology, self.paperclip):
             if checker is not None:
                 checker.cache_dir = cache_dir
@@ -212,6 +222,7 @@ class EnhancedHybridReferenceChecker:
             'semantic_scholar': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
             'openalex': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
             'crossref': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
+            'datacite': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
             'openreview': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
             'dblp': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
             'acl_anthology': {'success': 0, 'failure': 0, 'avg_time': 0, 'throttled': 0},
@@ -237,6 +248,7 @@ class EnhancedHybridReferenceChecker:
             'arxiv_citation': threading.Semaphore(2),   # ArXiv has 3s rate gap
             'semantic_scholar': threading.Semaphore(3),  # moderate parallelism
             'crossref': threading.Semaphore(3),
+            'datacite': threading.Semaphore(3),
             'openalex': threading.Semaphore(3),
             'dblp': threading.Semaphore(2),
             'openreview': threading.Semaphore(2),
@@ -286,6 +298,7 @@ class EnhancedHybridReferenceChecker:
             'semantic_scholar': 'Semantic Scholar',
             'openalex': 'OpenAlex',
             'crossref': 'CrossRef',
+            'datacite': 'DataCite',
             'dblp': 'DBLP',
             'openreview': 'OpenReview',
             'acl_anthology': 'ACL Anthology',
@@ -517,10 +530,20 @@ class EnhancedHybridReferenceChecker:
         if not verified_data:
             return False
         
-        # If the reference has authors, the verified data should also have authors
+        # If the reference has authors, the verified data should also have authors.
+        # Author lists are keyed differently per source: Semantic Scholar/OpenAlex
+        # use 'authors', CrossRef uses 'author', DataCite uses 'creators'. Check
+        # all of them so a canonical CrossRef/DataCite match isn't wrongly judged
+        # "incomplete" (which would demote it below the aggregators).
         cited_authors = reference.get('authors', [])
-        found_authors = verified_data.get('authors', [])
-        
+        found_authors = (
+            verified_data.get('authors')
+            or verified_data.get('author')      # CrossRef
+            or verified_data.get('creators')    # DataCite
+            or verified_data.get('authorships')  # OpenAlex
+            or []
+        )
+
         # If we cited authors but found none, the data is incomplete
         if cited_authors and not found_authors:
             logger.debug(f"Enhanced Hybrid: Data incomplete - cited authors {cited_authors} but found none")
@@ -1006,6 +1029,46 @@ class EnhancedHybridReferenceChecker:
 
         return result
 
+    def _try_canonical_primary(self, reference, failed_apis, attempted_apis):
+        """PRIMARY (canonical) TIER: CrossRef + DataCite, in that order.
+
+        The two DOI registration agencies are the authoritative source of
+        record for scholarly metadata (CrossRef = articles/conference papers,
+        DataCite = datasets/software/preprints — arXiv preprints included, since
+        arXiv mints its DOIs through DataCite under the 10.48550 prefix). Try
+        them BEFORE any secondary source (the dedicated arXiv checker, Semantic
+        Scholar, OpenAlex, …) so every reference is judged against the
+        registrant's own metadata first; everything else is secondary.
+
+        Returns ``(complete_result_or_None, last_crossref_result,
+        last_datacite_result)``. A clean, complete match short-circuits as the
+        first element; partial matches are handed back for Phase-3 fallback.
+        """
+        last_crossref_result = None
+        last_datacite_result = None
+        for _canon_name, _canon in (('crossref', self.crossref), ('datacite', self.datacite)):
+            if not _canon:
+                continue
+            self._append_attempted_api(attempted_apis, _canon_name)
+            verified_data, errors, url, success, failure_type, failure_detail = self._try_api(
+                _canon_name, _canon, reference)
+            if success:
+                if self._is_data_complete(verified_data, reference):
+                    return (verified_data, errors, url), last_crossref_result, last_datacite_result
+                if _canon_name == 'crossref':
+                    last_crossref_result = (verified_data, errors, url)
+                else:
+                    last_datacite_result = (verified_data, errors, url)
+            elif failure_type not in ('none', 'not_found'):
+                failed_apis.append({
+                    'name': _canon_name,
+                    'instance': _canon,
+                    'failure_type': failure_type,
+                    'failure_detail': failure_detail,
+                    'active': True,
+                })
+        return None, last_crossref_result, last_datacite_result
+
     def _verify_non_arxiv_parallel(self, reference, failed_apis, attempted_apis, skip_ss: bool = False):
         """Try Semantic Scholar first (highest hit rate), then fallback APIs in parallel.
         
@@ -1015,10 +1078,15 @@ class EnhancedHybridReferenceChecker:
         incomplete_results are kept as local variables to avoid thread-safety
         issues when multiple threads share the same checker instance.
         """
-        last_crossref_result = None
         last_openalex_result = None
-        
-        # Try Semantic Scholar first — it succeeds ~92% of the time.
+
+        # ── PRIMARY (canonical) TIER: CrossRef + DataCite ──
+        canon_result, last_crossref_result, last_datacite_result = self._try_canonical_primary(
+            reference, failed_apis, attempted_apis)
+        if canon_result is not None:
+            return canon_result, {}
+
+        # Secondary: Semantic Scholar (high hit rate for aggregated metadata).
         # Skip SS when the local DB (233M papers) already returned not_found:
         # if it's not in the DB, it's almost certainly not on the SS API either,
         # and the API call just wastes time and rate-limit budget.
@@ -1037,10 +1105,9 @@ class EnhancedHybridReferenceChecker:
                     'active': True,
                 })
         
-        # SS failed or incomplete — fire remaining APIs in parallel
+        # Secondary sources fire in parallel. CrossRef + DataCite are NOT here —
+        # they were already tried as the canonical primary tier above.
         fallback_apis = []
-        if self.crossref:
-            fallback_apis.append(('crossref', self.crossref))
         if self.openalex:
             fallback_apis.append(('openalex', self.openalex))
         if self.dblp:
@@ -1063,7 +1130,7 @@ class EnhancedHybridReferenceChecker:
                     futures[api_name] = pool.submit(
                         self._try_api, api_name, api_instance, reference)
 
-            priority = ['crossref', 'openalex', 'dblp', 'acl_anthology', 'paperclip']
+            priority = ['openalex', 'dblp', 'acl_anthology', 'paperclip']
             for api_name in priority:
                 if api_name not in futures:
                     continue
@@ -1082,6 +1149,8 @@ class EnhancedHybridReferenceChecker:
                         return (verified_data, errors, url), {}
                     if api_name == 'crossref':
                         last_crossref_result = (verified_data, errors, url)
+                    elif api_name == 'datacite':
+                        last_datacite_result = (verified_data, errors, url)
                     elif api_name == 'openalex':
                         last_openalex_result = (verified_data, errors, url)
 
@@ -1128,6 +1197,8 @@ class EnhancedHybridReferenceChecker:
         incomplete = {}
         if last_crossref_result:
             incomplete['crossref'] = last_crossref_result
+        if last_datacite_result:
+            incomplete['datacite'] = last_datacite_result
         if last_openalex_result:
             incomplete['openalex'] = last_openalex_result
         return None, incomplete
@@ -1491,7 +1562,92 @@ class EnhancedHybridReferenceChecker:
                 if arxiv_errors:
                     errors = (errors or []) + arxiv_errors
 
+        # 4. Universal DOI validation. Runs for EVERY reference with a cited
+        #    DOI — verified or not — so a typo'd or fabricated DOI can't slip
+        #    through, whether the paper was matched by a metadata checker or is
+        #    only later confirmed real by the LLM/web-search fallback (which
+        #    never examines the DOI itself).
+        errors = self._validate_cited_doi(reference, verified_data, errors or [])
+
         return verified_data, errors or [], url
+
+    @staticmethod
+    def _extract_authoritative_doi(verified_data: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Pull the DOI out of a verified record regardless of source format
+        (CrossRef 'DOI', DataCite/OpenAlex 'doi', Semantic Scholar
+        externalIds.DOI)."""
+        if not isinstance(verified_data, dict):
+            return None
+        for key in ('DOI', 'doi'):
+            v = verified_data.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        ext = verified_data.get('externalIds') or {}
+        if isinstance(ext, dict):
+            v = ext.get('DOI') or ext.get('doi')
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return None
+
+    def _validate_cited_doi(
+        self,
+        reference: Dict[str, Any],
+        verified_data: Optional[Dict[str, Any]],
+        errors: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Validate the reference's cited DOI against reality.
+
+        Catches DOIs the matching checker never examined (LLM-search /
+        web-page matches). Policy:
+          - cited DOI disagrees with the matched record's DOI:
+              · cited DOI resolves      → warning (likely an alternate DOI)
+              · cited DOI does not resolve → error (typo/fabricated) + correct DOI
+          - no authoritative DOI to compare, cited DOI does not resolve
+              → error (fabricated/typo), no correction available
+        A DOI error is intentionally a hard error — a wrong DOI sends readers to
+        the wrong (or nonexistent) work, which is worse than a missing venue.
+        """
+        # Never double-report if the matching checker already judged the DOI.
+        if any(e.get('error_type') == 'doi' or e.get('warning_type') == 'doi' for e in errors):
+            return errors
+
+        from refchecker.utils.doi_utils import (
+            extract_doi_from_url, compare_dois, validate_doi_resolves, normalize_doi,
+        )
+        from refchecker.utils.error_utils import format_doi_mismatch
+
+        cited_doi = reference.get('doi')
+        if not cited_doi:
+            url = reference.get('cited_url') or reference.get('url') or ''
+            cited_doi = extract_doi_from_url(url) if url else None
+        if not cited_doi:
+            return errors
+
+        auth_doi = self._extract_authoritative_doi(verified_data)
+
+        if auth_doi and not compare_dois(cited_doi, auth_doi):
+            if validate_doi_resolves(cited_doi):
+                errors.append({
+                    'warning_type': 'doi',
+                    'warning_details': format_doi_mismatch(cited_doi, auth_doi),
+                    'ref_doi_correct': auth_doi,
+                })
+            else:
+                errors.append({
+                    'error_type': 'doi',
+                    'error_details': format_doi_mismatch(cited_doi, auth_doi),
+                    'ref_doi_correct': auth_doi,
+                })
+        elif not auth_doi:
+            if not validate_doi_resolves(cited_doi):
+                errors.append({
+                    'error_type': 'doi',
+                    'error_details': (
+                        "Invalid DOI: cited DOI does not resolve\n"
+                        f"       cited:  {normalize_doi(cited_doi)}"
+                    ),
+                })
+        return errors
 
     def verify_reference(self, reference: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
         """Verify a reference and apply post-processing checks.
@@ -1627,9 +1783,25 @@ class EnhancedHybridReferenceChecker:
         # ── PHASE 1: Parallel API calls ──
         
         if is_arxiv:
-            # For explicit ArXiv refs, the cited ArXiv ID/URL is the source of
-            # truth. Verify it before local DB title search so a clean-looking
-            # database match cannot hide a wrong cited ArXiv target.
+            # PRIMARY (canonical) TIER first, even for ArXiv refs: arXiv mints its
+            # DOIs through DataCite (10.48550 prefix) and published versions live in
+            # CrossRef, so the registries are the authoritative source of record.
+            # Try them before the dedicated ArXiv checker, which is now a secondary
+            # source for references cited by bare ArXiv ID that the registries miss.
+            canon_result, canon_crossref, canon_datacite = self._try_canonical_primary(
+                reference, failed_apis, attempted_apis)
+            if canon_result is not None:
+                return canon_result
+            if canon_crossref or canon_datacite:
+                incomplete_data = {}
+                if canon_crossref:
+                    incomplete_data['crossref'] = canon_crossref
+                if canon_datacite:
+                    incomplete_data['datacite'] = canon_datacite
+
+            # Registries had no complete match. Fall back to the ArXiv checker: the
+            # cited ArXiv ID/URL is verified before local DB title search so a
+            # clean-looking database match cannot hide a wrong cited ArXiv target.
             result = self._verify_arxiv_parallel(reference, failed_apis, attempted_apis)
             if result is not None:
                 return self._handle_arxiv_result(result, reference)
@@ -1695,6 +1867,7 @@ class EnhancedHybridReferenceChecker:
         # Store incomplete results for Phase 3 fallback (thread-safe: returned
         # as local values from _verify_non_arxiv_parallel, not shared state)
         crossref_result = incomplete_data.get('crossref') if incomplete_data else None
+        datacite_result = incomplete_data.get('datacite') if incomplete_data else None
         openalex_result = incomplete_data.get('openalex') if incomplete_data else None
         
         # PHASE 2: If no API succeeded in Phase 1, retry failed APIs.
@@ -1769,11 +1942,16 @@ class EnhancedHybridReferenceChecker:
                         failed_api['failure_detail'] = retry_failure_detail
                         failed_api['active'] = retry_failure_type not in ('none', 'not_found')
         
-        # PHASE 3: If all APIs failed or returned incomplete data, use best available incomplete data as fallback
-        incomplete_results = [r for r in [crossref_result, openalex_result] if r is not None]
+        # PHASE 3: If all APIs failed or returned incomplete data, use best available incomplete data as fallback.
+        # An authoritative metadata match that carries a discrepancy (e.g. DataCite
+        # found the DOI record but the cited authors don't match) must win over the
+        # lenient Phase-4 web-page fallback below — otherwise the weak "the URL
+        # resolves" match hides both the real source and the real discrepancy.
+        incomplete_results = [r for r in [crossref_result, datacite_result, openalex_result] if r is not None]
         if incomplete_results:
-            # Prefer CrossRef over OpenAlex for incomplete data (usually more reliable)
-            best_incomplete = crossref_result if crossref_result else openalex_result
+            # Preference order mirrors the fallback priority: CrossRef, then
+            # DataCite (the two DOI registration agencies), then OpenAlex.
+            best_incomplete = crossref_result or datacite_result or openalex_result
             logger.debug("Enhanced Hybrid: No complete data found, using incomplete data as fallback")
             return best_incomplete
         

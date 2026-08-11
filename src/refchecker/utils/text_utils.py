@@ -3623,6 +3623,47 @@ def _is_garbage_author_name(name: str) -> bool:
     return False
 
 
+def cited_authors_all_strictly_match(cited_authors: list, correct_authors: list) -> bool:
+    """After ``compare_authors`` confirms a (lenient) match, decide whether any
+    cited author only matched via typo tolerance.
+
+    ``compare_authors`` deliberately tolerates one-character surname slips
+    ("Matchison" vs "Mitchison") so an OCR/typo doesn't wrongly read as a
+    different paper. Once identity is established (DOI/title match), such a slip
+    IS a citation error worth correcting. This runs a STRICT ``is_name_match``
+    (tolerant of initials and name order, strict on surname spelling): returns
+    ``False`` when some cited author matches no authoritative author strictly.
+
+    ``correct_authors`` may be dicts ({'name'} or {'given','family'}) or strings.
+    """
+    def _as_name(a):
+        if isinstance(a, dict):
+            if a.get('name'):
+                return a['name']
+            g, f = a.get('given'), a.get('family')
+            if g and f:
+                return f"{g} {f}"
+            return f or g or ''
+        return str(a or '')
+
+    # Pass RAW names to is_name_match — it normalizes internally (case,
+    # accents, hyphens, Vancouver initials) AND uses the comma to detect
+    # "Last, First" ordering. Pre-running normalize_author_name() here strips
+    # the comma, so "Vaswani, Ashish" vs "Ashish Vaswani" would read as a
+    # surname swap and false-flag a typo. is_name_match is order-insensitive
+    # on its own, so hand it the originals.
+    auth_names = [n for n in ((_as_name(a) or '').strip() for a in (correct_authors or [])) if n]
+    if not auth_names:
+        return True
+    for cited in (cited_authors or []):
+        c = (cited if isinstance(cited, str) else _as_name(cited) or '').strip()
+        if not c:
+            continue
+        if not any(is_name_match(c, a) for a in auth_names):
+            return False
+    return True
+
+
 def compare_authors(cited_authors: list, correct_authors: list, normalize_func=None) -> tuple:
     """
     Compare author lists to check if they match.
@@ -5717,10 +5758,26 @@ def titles_align_with_subtitle_tolerance(cited_title: str, actual_title: str) ->
     if nc == na:
         return True
 
-    # 1) Head-before-colon match — handles "X: subtitle" vs "X".
     nc_head = nc.split(':', 1)[0].strip()
     na_head = na.split(':', 1)[0].strip()
-    if nc_head and na_head and nc_head == na_head and len(nc_head) >= 20:
+
+    # Subtitle-tolerance is for "X" vs "X: subtitle" (one side carries extra
+    # metadata). When BOTH sides carry a subtitle and those subtitles genuinely
+    # DIFFER (neither empty, not equal, neither a prefix of the other), the two
+    # are different works that merely share a main title — e.g.
+    #   "…Research: A Physicist's View" vs "…Research: A Physicist's Perspective"
+    # — and must NOT be treated as aligned. This guards the colon-based rules
+    # (1, 3, 4) below without touching the "one side has no subtitle" cases.
+    _nc_sub = nc.split(':', 1)[1].strip() if ':' in nc else ''
+    _na_sub = na.split(':', 1)[1].strip() if ':' in na else ''
+    subtitles_conflict = bool(
+        _nc_sub and _na_sub and _nc_sub != _na_sub
+        and not _nc_sub.startswith(_na_sub) and not _na_sub.startswith(_nc_sub)
+    )
+
+    # 1) Head-before-colon match — handles "X: subtitle" vs "X".
+    if (nc_head and na_head and nc_head == na_head and len(nc_head) >= 20
+            and not subtitles_conflict):
         return True
 
     # 2) Strict prefix-extension — handles subtitle appended without colon,
@@ -5733,8 +5790,9 @@ def titles_align_with_subtitle_tolerance(cited_title: str, actual_title: str) ->
     # 3) Same after dropping all subtitles on both sides.
     if nc_head and na_head and nc_head == na_head and len(nc_head) >= 12:
         # Shorter threshold allowed when BOTH sides have a colon, because
-        # then the subtitles are genuinely additional metadata.
-        if ':' in nc and ':' in na:
+        # then the subtitles are genuinely additional metadata — UNLESS the
+        # subtitles themselves conflict (different works, same main title).
+        if ':' in nc and ':' in na and not subtitles_conflict:
             return True
 
     # 4) Field-scramble tolerance. PDF / bibtex extraction sometimes merges a
@@ -5760,7 +5818,7 @@ def titles_align_with_subtitle_tolerance(cited_title: str, actual_title: str) ->
         return out
 
     for big_orig, head in ((cited_title, na_head), (actual_title, nc_head)):
-        if not head or len(head) < 20:
+        if not head or len(head) < 20 or subtitles_conflict:
             continue
         for clause in _clauses(big_orig):
             if clause == head:

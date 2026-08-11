@@ -1529,6 +1529,7 @@ def _reverify_with_llm_metadata(
 
     from refchecker.utils.text_utils import (
         compare_authors,
+        cited_authors_all_strictly_match,
         compare_titles_with_latex_cleaning,
         strip_latex_commands,
         are_venues_substantially_different,
@@ -1566,12 +1567,24 @@ def _reverify_with_llm_metadata(
             if author_name
         ]
         if llm_author_list:
+            correct_str = ', '.join(a['name'] for a in llm_author_list)
             match, err_msg = compare_authors(cited_authors, llm_author_list)
             if not match:
-                correct_str = ', '.join(a['name'] for a in llm_author_list)
                 new_errors.append({
                     'error_type': 'author',
                     'error_details': err_msg,
+                    'ref_authors_correct': correct_str,
+                })
+            elif not cited_authors_all_strictly_match(cited_authors, llm_author_list):
+                # Lenient match passed but a cited surname only matched via typo
+                # tolerance ("Matchison" vs "Mitchison"); correct the misspelling.
+                new_errors.append({
+                    'error_type': 'author',
+                    'error_details': (
+                        "Author name likely misspelled:\n"
+                        f"       cited:  {', '.join(str(a) for a in cited_authors)}\n"
+                        f"       actual: {correct_str}"
+                    ),
                     'ref_authors_correct': correct_str,
                 })
 
@@ -1634,6 +1647,8 @@ _LLM_SOURCE_HOST_LABELS = (
     ('api.openalex', 'OpenAlex'),
     ('doi.org', 'CrossRef'),
     ('crossref.org', 'CrossRef'),
+    ('datacite.org', 'DataCite'),
+    ('api.datacite', 'DataCite'),
     ('dblp.org', 'DBLP'),
     ('aclanthology.org', 'ACL Anthology'),
     ('arxiv.org', 'arXiv'),
@@ -1760,6 +1775,100 @@ def _rerun_hallucination_for_reverified_errors(
 
 
 def apply_hallucination_verdict(
+    result: Dict[str, Any],
+    assessment: Dict[str, Any],
+    reference: Optional[Dict[str, Any]] = None,
+    standard_refchecker: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    llm_client: Any = None,
+    web_searcher: Any = None,
+    _assessment_round: int = 0,
+) -> Dict[str, Any]:
+    """Map a hallucination verdict to status/errors, then enforce DOI validity.
+
+    The existence verdict ("is this paper real?") is **orthogonal** to whether
+    the *cited DOI* is correct — a confirmed-real paper can still cite a
+    fabricated or typo'd DOI that sends readers to the wrong (or nonexistent)
+    work. So after the verdict decides status/errors (which may clear the
+    original database errors), we independently re-check the cited DOI against
+    the confirmed paper's authoritative DOI and surface a hard DOI error even
+    on an otherwise-"verified" result.
+    """
+    result = _apply_hallucination_verdict_core(
+        result, assessment, reference=reference,
+        standard_refchecker=standard_refchecker,
+        llm_client=llm_client, web_searcher=web_searcher,
+        _assessment_round=_assessment_round,
+    )
+    if reference is not None:
+        result = _enforce_cited_doi_validity(result, reference)
+    return result
+
+
+def _doi_from_any_url(url: Optional[str]) -> Optional[str]:
+    """Pull a DOI out of any URL that embeds one in its path — doi.org,
+    biorxiv, publisher landing pages — stripping a trailing preprint version
+    (``v1``/``v2``). Offline, no network."""
+    if not url:
+        return None
+    m = re.search(r'(10\.\d{4,9}/[^\s?#"<>]+)', url)
+    if not m:
+        return None
+    doi = m.group(1).rstrip('.').rstrip(')')
+    doi = re.sub(r'v\d+$', '', doi)  # biorxiv/medrxiv version suffix
+    return doi or None
+
+
+def _authoritative_doi_from_result(result: Dict[str, Any]) -> Optional[str]:
+    """Extract the authoritative DOI the LLM/DB match resolved to — from the
+    result's authoritative_urls or the hallucination assessment link. Offline."""
+    for u in (result.get('authoritative_urls') or []):
+        if isinstance(u, dict):
+            doi = _doi_from_any_url(u.get('url'))
+            if doi:
+                return doi
+    assessment = result.get('hallucination_assessment') or {}
+    return _doi_from_any_url(assessment.get('link'))
+
+
+def _enforce_cited_doi_validity(
+    result: Dict[str, Any],
+    reference: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Add a hard DOI error when the cited DOI disagrees with the confirmed
+    paper's DOI. Runs regardless of the existence verdict, so a fabricated /
+    typo'd DOI can't ride through as 'verified'. Offline: compares the cited
+    DOI against the authoritative DOI already present in the result.
+    """
+    errors = list(result.get('errors') or [])
+    if any(e.get('error_type') == 'doi' or e.get('warning_type') == 'doi' for e in errors):
+        return result  # a checker already judged the DOI
+
+    from refchecker.utils.doi_utils import extract_doi_from_url, compare_dois
+    cited_doi = reference.get('doi')
+    if not cited_doi:
+        url = reference.get('cited_url') or reference.get('url') or ''
+        cited_doi = extract_doi_from_url(url) if url else None
+    if not cited_doi:
+        return result
+
+    auth_doi = _authoritative_doi_from_result(result)
+    if not auth_doi or compare_dois(cited_doi, auth_doi):
+        return result  # nothing authoritative to compare against, or they agree
+
+    from refchecker.utils.error_utils import format_doi_mismatch
+    errors.append({
+        'error_type': 'doi',
+        'error_details': format_doi_mismatch(cited_doi, auth_doi),
+        'ref_doi_correct': auth_doi,
+    })
+    result = dict(result)
+    result['errors'] = errors
+    if result.get('status') in ('verified', 'warning', None):
+        result['status'] = 'error'
+    return result
+
+
+def _apply_hallucination_verdict_core(
     result: Dict[str, Any],
     assessment: Dict[str, Any],
     reference: Optional[Dict[str, Any]] = None,
