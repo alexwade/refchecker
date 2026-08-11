@@ -44,6 +44,26 @@
   <sub>Native desktop builds powered by <a href="tauri-app/">Tauri</a> · Built and signed by GitHub Actions on every release tag.</sub>
 </p>
 
+---
+
+> ### 🔀 This is a fork
+> This repository is a fork of **[markrussinovich/refchecker](https://github.com/markrussinovich/refchecker)** by Mark Russinovich (MIT-licensed). **All upstream functionality is preserved.** This fork adds a **DataCite verification source** and several **verification-policy improvements**, summarized below and maintained on the [`datacite-source`](https://github.com/alexwade/refchecker/tree/datacite-source) branch. Credit for the original project belongs to the upstream authors.
+
+### 🧩 Local additions in this fork
+
+- **DataCite verification source** — a new checker for the [DataCite REST API](https://api.datacite.org), wired into the hybrid checker as a *canonical/primary* source alongside CrossRef (the two DOI registration agencies). For references cited by a bare arXiv ID, it reconstructs the `10.48550/arXiv.*` DOI and recommends adopting the registered DOI form.
+- **Canonical-first source ordering** — CrossRef + DataCite are consulted *before* the aggregators (Semantic Scholar, OpenAlex, …) **and before** the arXiv checker, so each reference is judged against the registrant's own metadata first.
+- **Title correction** — a cited title that diverges from the CrossRef/DataCite record is corrected to the canonical title (JATS/HTML markup stripped).
+- **Author-typo correction (order-insensitive)** — once identity is confirmed, a strict re-check flags surname misspellings (e.g. *Matchison → Mitchison*) regardless of "Last, First" vs "First Last" ordering.
+- **Universal cited-DOI validation** — a mistyped DOI returns the corrected DOI; a fabricated / non-resolving DOI is raised as an error — on every match path.
+- **arXiv-ID validation** — a malformed or mismatched cited arXiv identifier is flagged with the correct `arxiv.org/abs/…` URL.
+- **Venue policy** — a missing venue is now a **warning**, not an error.
+- **Local deployment extras** — the Dockerfile bundles the Paperclip SDK wheel (distributed outside PyPI), and a `REFCHECKER_DISABLE_VERIFIED_CACHE` env flag disables the verified-reference cache for demos.
+
+<sub>Primary new/changed files: `src/refchecker/checkers/datacite.py` (+ `tests/unit/test_datacite_checker.py`, `test_strict_author_match.py`), and edits to `enhanced_hybrid_checker.py`, `crossref.py`, `utils/text_utils.py`, `arxiv_citation.py`, `core/hallucination_policy.py`, and the Semantic Scholar checkers. See the <a href="https://github.com/alexwade/refchecker/compare/main...datacite-source">branch diff</a> for the full changeset.</sub>
+
+---
+
 ### ✨ What the desktop app adds
 
 The desktop app wraps the same engine in a native Tauri shell and layers on a full
