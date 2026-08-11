@@ -43,6 +43,16 @@ COPY requirements-docker.txt .
 RUN pip install --no-cache-dir --upgrade pip wheel && \
     pip install --no-cache-dir -r requirements-docker.txt
 
+# Paperclip SDK — distributed only as a direct wheel (not on PyPI), and served
+# as "paperclip.whl", a name pip rejects as non-PEP-427. ADD downloads it to a
+# valid {name}-{version}-py3-none-any.whl so pip accepts it. Optional secondary
+# source: checkers/paperclip.py stays inert unless PAPERCLIP_API_KEY is set.
+# Version is pinned for reproducibility; bump both the URL dest and this pin when
+# paperclip.gxl.ai publishes a new wheel (the build fails loudly on a mismatch).
+ADD https://paperclip.gxl.ai/paperclip.whl /tmp/gxl_paperclip-0.7.23-py3-none-any.whl
+RUN pip install --no-cache-dir /tmp/gxl_paperclip-0.7.23-py3-none-any.whl && \
+    rm -f /tmp/gxl_paperclip-0.7.23-py3-none-any.whl
+
 # =============================================================================
 # Stage 3: Runtime image
 # =============================================================================

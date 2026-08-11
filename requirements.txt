@@ -43,12 +43,15 @@ nltk>=3.9.4
 scikit-learn>=1.8.0
 joblib>=1.5.3
 
-# Paperclip biomedical full-text / arXiv search — used as an OPTIONAL
-# secondary verification tier. Bundled so users only need to set
-# PAPERCLIP_API_KEY in Settings; no extra pip step. The checker
-# (src/refchecker/checkers/paperclip.py) is inert when the key is
-# missing, so shipping this dep is safe by default.
-gxl-paperclip>=0.1.0
+# Paperclip biomedical full-text / arXiv search — OPTIONAL secondary
+# verification tier. NOT on PyPI: it's published only as a direct wheel at
+# https://paperclip.gxl.ai/paperclip.whl (installed in the Dockerfile via ADD +
+# pip). The checker (src/refchecker/checkers/paperclip.py) is inert unless
+# PAPERCLIP_API_KEY is set, so its absence is harmless.
+# For a local (non-Docker) install, fetch and rename the wheel so pip accepts it:
+#   curl -fsSL https://paperclip.gxl.ai/paperclip.whl -o gxl_paperclip-0.7.23-py3-none-any.whl
+#   pip install gxl_paperclip-0.7.23-py3-none-any.whl
+# (a bare "paperclip.whl" is rejected as a non-PEP-427 wheel filename)
 
 # vLLM support (for local model inference) - optional, install separately
 # These have complex dependency chains (torch, numba, etc.)

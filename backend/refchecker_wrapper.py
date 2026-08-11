@@ -59,6 +59,11 @@ import arxiv
 logger = logging.getLogger(__name__)
 
 
+def _env_flag(name: str) -> bool:
+    """True when an env var is set to a truthy value (1/true/yes/on)."""
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _llm_found_metadata_matches_citation(result: Dict[str, Any]) -> bool:
     assessment = result.get('hallucination_assessment') or {}
     if assessment.get('verdict') != 'LIKELY' or not assessment.get('link'):
@@ -3496,16 +3501,22 @@ class ProgressRefChecker:
             # Global cache short-circuit: if this reference has been verified
             # before (DOI / arXiv / title+year match), reuse the stored result
             # rather than re-hitting external APIs.
-            try:
-                from .database import db as _db
-                cached = await _db.lookup_verified_reference(reference)
-                if cached and isinstance(cached.get("result"), dict) and cached["result"]:
-                    cached_result = dict(cached["result"])
-                    cached_result["index"] = index
-                    cached_result["from_cache"] = True
-                    return cached_result
-            except Exception as _e:
-                logger.debug("Global cache lookup skipped: %s", _e)
+            #
+            # Set REFCHECKER_DISABLE_VERIFIED_CACHE=true to always re-verify
+            # (e.g. for demos, or while iterating on verification logic, where a
+            # stale "verified" result would otherwise be served for a reference
+            # checked before the change).
+            if not _env_flag("REFCHECKER_DISABLE_VERIFIED_CACHE"):
+                try:
+                    from .database import db as _db
+                    cached = await _db.lookup_verified_reference(reference)
+                    if cached and isinstance(cached.get("result"), dict) and cached["result"]:
+                        cached_result = dict(cached["result"])
+                        cached_result["index"] = index
+                        cached_result["from_cache"] = True
+                        return cached_result
+                except Exception as _e:
+                    logger.debug("Global cache lookup skipped: %s", _e)
 
             # Use the hybrid checker with timeout protection
             import asyncio
@@ -3848,8 +3859,9 @@ class ProgressRefChecker:
             # the same seminal papers across many documents.
             try:
                 from .database import db as _db
-                cached = await _db.lookup_verified_reference(reference)
-                if not (cached and isinstance(cached.get("result"), dict) and cached["result"]):
+                _use_cache = not _env_flag("REFCHECKER_DISABLE_VERIFIED_CACHE")
+                cached = await _db.lookup_verified_reference(reference) if _use_cache else None
+                if _use_cache and not (cached and isinstance(cached.get("result"), dict) and cached["result"]):
                     fuzzy = await _db.find_verified_by_fuzzy(reference)
                     if fuzzy and isinstance(fuzzy.get("result"), dict) and fuzzy["result"]:
                         cached = fuzzy
@@ -3992,7 +4004,10 @@ class ProgressRefChecker:
         # never block the verification result.
         try:
             from .database import db as _db
-            xcheck = await _db.cross_check_seen_refs(reference)
+            # Skip the Seen-Refs cross-check when the verified-reference cache is
+            # disabled (e.g. demo mode) — it reads previously-cached refs, which
+            # would otherwise surface "cache_inconsistency" even with caching off.
+            xcheck = None if _env_flag("REFCHECKER_DISABLE_VERIFIED_CACHE") else await _db.cross_check_seen_refs(reference)
             if xcheck:
                 warnings_list = result.setdefault("warnings", [])
                 for entry in xcheck[:3]:
