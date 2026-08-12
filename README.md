@@ -1,12 +1,8 @@
 # RefChecker
 
 <p align="center">
-  <img alt="RefChecker" src="assets/hero.svg" width="100%">
-</p>
-
-<p align="center">
   <strong>Validate reference accuracy in academic papers.</strong><br>
-  Catch citation errors, fabricated references, and metadata mismatches before they reach reviewers.
+  Catch and correct citation errors, fabricated references, and metadata mismatches.
 </p>
 
 <p align="center">
@@ -22,28 +18,6 @@
   <a href="#deployment">Deployment</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/markrussinovich/refchecker/releases/latest/download/RefChecker-macos-arm64.dmg">
-    <img alt="Download for macOS" src="assets/download-macos.svg" height="56">
-  </a>
-  &nbsp;
-  <a href="https://github.com/markrussinovich/refchecker/releases/latest/download/RefChecker-windows-x64.msi">
-    <img alt="Download for Windows" src="assets/download-windows.svg" height="56">
-  </a>
-</p>
-
-<p align="center">
-  <sub>
-    Linux: <a href="https://github.com/markrussinovich/refchecker/releases/latest/download/RefChecker-linux-x64.AppImage">.AppImage</a> ·
-    <a href="https://github.com/markrussinovich/refchecker/releases/latest/download/RefChecker-linux-x64.deb">.deb</a> ·
-    <a href="https://github.com/markrussinovich/refchecker/releases/latest">all builds</a>
-  </sub>
-</p>
-
-<p align="center">
-  <sub>Native desktop builds powered by <a href="tauri-app/">Tauri</a> · Built and signed by GitHub Actions on every release tag.</sub>
-</p>
-
 ---
 
 > ### 🔀 This is a fork
@@ -51,11 +25,11 @@
 
 ### 🧩 Local additions in this fork
 
-- **DataCite verification source** — a new checker for the [DataCite REST API](https://api.datacite.org), wired into the hybrid checker as a *canonical/primary* source alongside CrossRef (the two DOI registration agencies). For references cited by a bare arXiv ID, it reconstructs the `10.48550/arXiv.*` DOI and recommends adopting the registered DOI form.
+- **DataCite verification source** — a new checker for the [DataCite REST API](https://api.datacite.org), wired into the hybrid checker as a *canonical/primary* source alongside CrossRef (the two DOI primary registration agencies). For references cited by a bare arXiv ID, it reconstructs the `10.48550/arXiv.*` DOI and recommends adopting the registered DOI form.
 - **Canonical-first source ordering** — CrossRef + DataCite are consulted *before* the aggregators (Semantic Scholar, OpenAlex, …) **and before** the arXiv checker, so each reference is judged against the registrant's own metadata first.
 - **Title correction** — a cited title that diverges from the CrossRef/DataCite record is corrected to the canonical title (JATS/HTML markup stripped).
 - **Author-typo correction (order-insensitive)** — once identity is confirmed, a strict re-check flags surname misspellings (e.g. *Matchison → Mitchison*) regardless of "Last, First" vs "First Last" ordering.
-- **Universal cited-DOI validation** — a mistyped DOI returns the corrected DOI; a fabricated / non-resolving DOI is raised as an error — on every match path.
+- **Universal cited-DOI validation** — a mistyped DOI returns the corrected DOI; a fabricated / non-resolving DOI is raised as an error
 - **arXiv-ID validation** — a malformed or mismatched cited arXiv identifier is flagged with the correct `arxiv.org/abs/…` URL.
 - **Venue policy** — a missing venue is now a **warning**, not an error.
 - **Local deployment extras** — the Dockerfile bundles the Paperclip SDK wheel (distributed outside PyPI), and a `REFCHECKER_DISABLE_VERIFIED_CACHE` env flag disables the verified-reference cache for demos.
